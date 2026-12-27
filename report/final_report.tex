@@ -1,0 +1,416 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,graphicx,booktabs,tabularx,array,float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}}
+\newcommand{\ket}[1]{\lvert #1\rangle}
+\newcommand{\pl}{P_{\mathrm{L}}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\renewcommand{\arraystretch}{1.1}
+\title{\textbf{Detection and Correction of Bit-Flip Errors\\ Using Dynamic Quantum Circuits}}
+\author{ENES ELDE\c{S} \quad SAF\.{I}YYE YARIMCI \quad NESL\.{I}HAN ASLAN}
+\date{Quantum Computing --  Quantum Error Correction\\Dynamic-Circuit Feedback for Error Detection\\December 2026}
+\begin{document}
+\maketitle
+\vspace{-1em}
+\begin{abstract}
+Quantum error correction requires error information to be extracted without directly measuring the encoded state. We implemented a three-qubit bit-flip code using mid-circuit ancilla measurements and conditional quantum gates in Qiskit Aer. We evaluated 16 deterministic error scenarios, eight superposition scenarios and 11 independent bit-flip probabilities using 244,000 simulation shots in total. All zero- and single-error scenarios recovered the original logical value, whereas two errors led to incorrect correction and three errors were undetected. All 8,000 superposition measurements returned zero, supporting preservation of the tested state but not establishing correction of multiple errors. At a physical error probability of 0.05, the measured logical error probability was 0.00770, an 84.6\% reduction relative to an unprotected qubit. The noise sweep agreed closely with the theoretical repetition-code model, demonstrating the effectiveness and limits of dynamic correction under controlled simulation conditions.
+\end{abstract}
+\textbf{Keywords:} quantum error correction; bit-flip code; syndrome measurement; classical feedforward; Qiskit Aer.
+
+\section{Introduction}
+Quantum systems are susceptible to errors that can alter the information stored in a qubit. Reliable quantum computation therefore depends on techniques for detecting and correcting errors without destroying the quantum information being protected. Unlike classical repetition, quantum error correction cannot create independent copies of an arbitrary unknown state. Instead, it uses an encoding that distributes logical information across multiple physical qubits.
+
+The three-qubit repetition code is a simple example of this approach. It encodes one logical qubit in three data qubits and distinguishes single bit-flip errors using parity measurements \cite{repetition}. Dynamic circuits extend this procedure by allowing measurement outcomes to control later quantum operations during the same execution \cite{qiskit2024,dynamic}. This classical feedforward provides a direct way to implement conditional correction rather than determining a correction only after the circuit has finished.
+
+Our objective was to implement and evaluate a dynamic three-qubit bit-flip code and determine whether its observed behaviour agrees with theory. We examined all deterministic bit-flip patterns for both logical basis states, tested the preservation of an equal superposition, and compared the logical error probability under independent random errors with the theoretical prediction. The study focuses on one correction cycle in a simulator, rather than fault-tolerant hardware operation or feedback latency.
+
+\clearpage
+\section{Theoretical Background}
+\label{sec:theory}
+\subsection{Encoding and bit-flip errors}
+An arbitrary pure qubit state can be written as
+\begin{equation}
+\ket{\psi}=\alpha\ket{0}+\beta\ket{1},\qquad
+|\alpha|^2+|\beta|^2=1.
+\end{equation}
+The Pauli-$X$ operator represents a bit flip:
+\begin{equation}
+X=\begin{pmatrix}0&1\\1&0\end{pmatrix},\qquad
+X\ket{0}=\ket{1},\quad X\ket{1}=\ket{0}.
+\end{equation}
+A bit flip exchanges the computational basis amplitudes. To protect against it, the repetition code defines $\ket{0_{\mathrm{L}}}=\ket{000}$ and $\ket{1_{\mathrm{L}}}=\ket{111}$. Starting from $\ket{\psi}\ket{00}$, two controlled-NOT (CNOT) gates yield
+\begin{equation}
+\ket{\psi_{\mathrm{L}}}=\alpha\ket{000}+\beta\ket{111}.
+\label{eq:encoding}
+\end{equation}
+This operation creates an encoded, generally entangled state, not three independent copies of $\ket{\psi}$. The encoding is therefore compatible with the no-cloning theorem.
+
+\subsection{Parity, syndrome and error location}
+The code measures two commuting parity observables, $Z_{d_0}Z_{d_1}$ and $Z_{d_1}Z_{d_2}$, using two ancillas. In binary notation, their measurement outcomes are
+\begin{equation}
+s_0=d_0\oplus d_1,\qquad s_1=d_1\oplus d_2.
+\label{eq:parity}
+\end{equation}
+Here $\oplus$ denotes XOR of the computational-basis bits. Both $\ket{000}$ and $\ket{111}$ have even neighbouring parities. Consequently, measuring these observables distinguishes error syndromes without distinguishing the two logical basis components \cite{repetition}. For example, an error on $d_1$ transforms Equation~\eqref{eq:encoding} into $\alpha\ket{010}+\beta\ket{101}$. Both components have syndrome $11$, allowing the error to be identified under the single-error assumption without revealing $\alpha$ or $\beta$. Applying $X$ to $d_1$ restores the encoded state.
+
+The eight physical error patterns map onto only four syndromes: each pattern shares its syndrome with the complementary pattern. Under the single-error assumption, the correction selects the pattern of lowest weight. With two or three flips, the residual error is $X_{d_0}X_{d_1}X_{d_2}$, which exchanges the encoded logical basis states.
+
+\subsection{Expected logical error probability}
+If each data qubit flips independently with probability $p$ and all correction operations are ideal, logical failure occurs exactly when two or three data qubits flip. The probability of $k$ flips is $\binom{3}{k}p^k(1-p)^{3-k}$. The expected failure probability is therefore
+\begin{equation}
+\pl=3p^2(1-p)+p^3=3p^2-2p^3.
+\label{eq:logical}
+\end{equation}
+An unprotected qubit has error probability $p$. Subtracting Equation~\eqref{eq:logical} from this baseline gives $p-\pl=p(1-p)(1-2p)$. Thus, the code reduces the logical error probability for $0<p<0.5$, with equality at $p=0$ and $p=0.5$. This prediction provides the reference for our random-error experiment.
+
+\clearpage
+\section{Methodology and Implementation}
+\label{sec:method}
+\subsection{Dynamic circuit architecture}
+We constructed the circuit in Python using Qiskit and executed it using Qiskit Aer. The implementation documentation records Qiskit 2.6.3 and Aer 0.18.4. Qiskit supports classical control within a circuit, while Aer provides controlled simulation of quantum error channels \cite{qiskit2024,dynamic,aer}. We used three data qubits ($d_0,d_1,d_2$), two syndrome ancillas ($a_0,a_1$), a two-bit classical syndrome register (\texttt{syn}) and a three-bit output register (\texttt{out}).
+
+Figure~\ref{fig:circuit} illustrates the circuit with an injected error on $d_1$. The barriers separate five stages: encoding, error injection, syndrome extraction, correction and final measurement.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{circuit.png}
+\caption{Implemented dynamic bit-flip correction circuit for an error on $d_1$. The conditional blocks apply $X$ according to the measured syndrome.}
+\label{fig:circuit}
+\end{figure}
+
+\textbf{Encoding and error injection.} We prepared the logical input on $d_0$, initialised the other data qubits in $\ket{0}$, and applied CNOT gates from $d_0$ to $d_1$ and $d_2$. We introduced selected error patterns using $X$ gates after encoding. In the random-error experiment, identity gates replaced deterministic error gates.
+
+\textbf{Syndrome extraction and conditional correction.} We applied CNOT gates from $d_0,d_1$ to $a_0$ and from $d_1,d_2$ to $a_1$. We measured both ancillas into \texttt{syn}. The circuit then evaluated three \texttt{if\_test} conditions and applied the appropriate $X$ gate. Table~\ref{tab:syndrome} specifies the exact register mapping.
+
+\begin{table}[H]
+\centering
+\caption{Syndrome decoder used by the dynamic circuit. The interpretation assumes at most one bit flip.}
+\label{tab:syndrome}
+\begin{tabular}{cccll}
+\toprule
+$s_0s_1$ & Display $s_1s_0$ & Register value & Interpretation & Action \\
+\midrule
+00 & 00 & 0 & No error & None \\
+10 & 01 & 1 & $d_0$ flipped & $X$ on $d_0$ \\
+11 & 11 & 3 & $d_1$ flipped & $X$ on $d_1$ \\
+01 & 10 & 2 & $d_2$ flipped & $X$ on $d_2$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Each conditional block is evaluated against the same syndrome, so at most one correction is applied per shot. Finally, we measured the three data qubits into \texttt{out}. The correction occurs before final measurement, rather than as post-processing of the final counts.
+
+\clearpage
+\subsection{Experimental design and evaluation metrics}
+We designed three complementary experiments to distinguish functional correctness, coherence preservation and statistical error suppression. Table~\ref{tab:design} summarises the configuration of each experiment. A shot denotes one execution and measurement of the circuit.
+
+\begin{table}[H]
+\centering
+\caption{Experimental configurations. The combined number of recorded simulation shots is 244,000, excluding separate unit tests.}
+\label{tab:design}
+\begin{tabularx}{\textwidth}{@{}Xlrr@{}}
+\toprule
+Experiment & Conditions & Shots/condition & Total shots \\
+\midrule
+Deterministic errors & $2\times 8=16$ & 1,000 & 16,000 \\
+Superposition & 8 & 1,000 & 8,000 \\
+Random-error sweep & 11 & 20,000 & 220,000 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsubsection{Deterministic error scenarios}
+We evaluated every subset of flipped data qubits for both $\ket{0}$ and $\ket{1}$. For each combination, the simulator returned counts containing the final data register and syndrome register. We compared the measured syndrome and final output with their expected values. We classified cases as correct without an error, successfully corrected, incorrectly corrected, or undetected. Successful logical recovery required the final output to match the original logical basis value.
+
+\subsubsection{Superposition preservation experiment}
+We prepared $\ket{+}=(\ket{0}+\ket{1})/\sqrt{2}$ by applying a Hadamard gate to $d_0$. After encoding, injecting the selected bit flips, extracting the syndrome and applying conditional correction, we reversed the encoding using the two CNOT gates in reverse order. We then applied a second Hadamard gate and measured $d_0$. An intact $\ket{+}$ state yields outcome 0. Complete dephasing of the equal superposition would instead produce approximately equal counts of 0 and 1. Because $X\ket{+}=\ket{+}$, this measurement does not distinguish an intact superposition from a logical bit flip acting on $\ket{+}$.
+
+\subsubsection{Random-error probability sweep}
+We introduced an identity gate on each data qubit during the error stage. Aer applied the Pauli channel
+\begin{equation}
+\mathcal{E}_{p}(\rho)=(1-p)\rho+pX\rho X
+\end{equation}
+to these gates independently using \texttt{NoiseModel} and \texttt{pauli\_error} \cite{aer}. We ran the circuits without transpilation to retain the identity gates during circuit optimisation. Other gates and measurements were ideal.
+
+We varied $p$ from 0 to 0.5 in increments of 0.05 and used 20,000 shots for each probability. Each shot began in logical $\ket{0}$. The measured logical error probability was calculated as
+\begin{equation}
+\widehat{P}_{\mathrm{L}}=\frac{N(\mathrm{out}\ne 000)}{N_{\mathrm{shots}}}.
+\label{eq:estimate}
+\end{equation}
+The simulation used seed 42 for the deterministic and superposition experiments. In the noise sweep, the seed for probability index $i$ was $42+i(20000+1)$ to reduce the reuse of closely related random samples. We compared the measured probability with Equation~\eqref{eq:logical} and the unprotected baseline $p$.
+
+\clearpage
+\section{Results}
+\label{sec:results}
+\subsection{Deterministic error correction and failure analysis}
+The deterministic tests produced the syndrome and final output predicted by the theoretical decoder in all 16 cases. Table~\ref{tab:cases} presents the eight error patterns across both initial logical basis states. The syndrome is common to both inputs because changing every data bit leaves the parity unchanged.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Recorded deterministic results for both logical inputs (1,000 shots per input and error pattern). Source: \texttt{results/cases.csv}.}
+\label{tab:cases}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Flipped qubits & Syndrome $s_0s_1$ & Output ($\ket{0}$) & Output ($\ket{1}$) & Outcome \\
+\midrule
+None & 00 & 000 & 111 & Correct \\
+$d_0$ & 10 & 000 & 111 & Corrected \\
+$d_1$ & 11 & 000 & 111 & Corrected \\
+$d_2$ & 01 & 000 & 111 & Corrected \\
+$d_0+d_1$ & 01 & 111 & 000 & Wrong correction \\
+$d_0+d_2$ & 11 & 111 & 000 & Wrong correction \\
+$d_1+d_2$ & 10 & 111 & 000 & Wrong correction \\
+$d_0+d_1+d_2$ & 00 & 111 & 000 & Undetected \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The two no-error cases and six single-error cases recovered the original logical value in every recorded shot. The remaining eight cases failed to recover that value, as predicted by the code's single-error correction capability. Two flips produce the syndrome of the complementary single flip. Three flips preserve both parities and therefore do not trigger correction.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth]{hist_L0_d0.png}
+\small (a) Single error on $d_0$
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth]{hist_L0_d0_d1.png}
+\small (b) Two errors on $d_0,d_1$
+\end{minipage}
+\caption{Representative outcome histograms for a logical $\ket{0}$ input. (a) All 1,000 shots return \texttt{000 01} (successful recovery). (b) All 1,000 return \texttt{111 10} (incorrect recovery). The count key is ordered as \texttt{out syn}, with the syndrome printed as $s_1s_0$.}
+\label{fig:histograms}
+\end{figure}
+
+Figure~\ref{fig:histograms} illustrates why a nonzero syndrome is insufficient to establish successful correction: in (b), inconsistent parity is detected, but the decoder selects the wrong qubit and inverts the logical state. Eight of the 16 configurations recovered the original state, while all 16 produced the expected outcome. The latter is a measure of agreement with theory, not a claim of 100\% logical recovery. Appendix~\ref{app:histograms} presents all 16 original histograms for both logical inputs.
+
+\clearpage
+\subsection{Preservation of the tested superposition}
+The second experiment investigated whether syndrome extraction preserves the coherence of an encoded logical $\ket{+}$ state. Table~\ref{tab:superposition} reports all eight error patterns. For every pattern, the measured syndrome agreed with the expected parities and all 1,000 shots returned outcome 0 after inverse encoding and the final Hadamard gate.
+
+\begin{table}[H]
+\centering
+\caption{Superposition measurement results after decoding and the final Hadamard gate. Source: \texttt{results/superposition.csv}.}
+\label{tab:superposition}
+\begin{tabular}{lcrr}
+\toprule
+Flipped qubits & Syndrome $s_0s_1$ & Outcome 0 & Outcome 1 \\
+\midrule
+None & 00 & 1,000 & 0 \\
+$d_0$ & 10 & 1,000 & 0 \\
+$d_1$ & 11 & 1,000 & 0 \\
+$d_2$ & 01 & 1,000 & 0 \\
+$d_0+d_1$ & 01 & 1,000 & 0 \\
+$d_0+d_2$ & 11 & 1,000 & 0 \\
+$d_1+d_2$ & 10 & 1,000 & 0 \\
+$d_0+d_1+d_2$ & 00 & 1,000 & 0 \\
+\midrule
+Total & & 8,000 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+An encoded equal superposition is
+\begin{equation}
+\ket{+_{\mathrm{L}}}=\frac{\ket{000}+\ket{111}}{\sqrt{2}}.
+\end{equation}
+After an ideal recovery from a single bit flip, inverse encoding leaves the logical qubit in $\ket{+}$. The second Hadamard gate maps $\ket{+}$ to $\ket{0}$. If the syndrome measurement had fully distinguished the logical components, the decoded state would be a mixture of $\ket{0}$ and $\ket{1}$; the probability of measuring outcome 1 after the Hadamard gate would then be $1/2$. No such outcome was recorded in any of the 8,000 shots.
+
+The fact that every two- and three-error case also passed the superposition measurement requires careful interpretation. For a residual logical bit flip,
+\begin{equation}
+X_{\mathrm{L}}\ket{+_{\mathrm{L}}}
+=\frac{\ket{111}+\ket{000}}{\sqrt{2}}
+=\ket{+_{\mathrm{L}}}.
+\end{equation}
+Consequently, the tested state remains unchanged even when the decoder would fail for a different input. The experiment provides evidence that the implemented parity measurement did not destroy this equal superposition under the specified bit-flip model. It is not a general fidelity measurement, does not verify multi-error correction, and cannot by itself establish preservation of every possible logical input. The deterministic basis-state experiment provides complementary evidence for identifying incorrect correction.
+
+\clearpage
+\subsection{Logical error probability under random bit flips}
+We compared the measured logical error probability with the theoretical prediction and the unprotected baseline at 11 values of $p$. Figure~\ref{fig:noise} shows that the simulated points closely follow the theoretical curve.
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.66\textwidth]{noise_sweep.png}
+\caption{Measured and theoretical logical error probabilities versus the unprotected baseline. Each measured point represents 20,000 shots.}
+\label{fig:noise}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\caption{Full noise-sweep results. Incorrect outputs = measured probability $\times 20{,}000$; difference = measured minus theory. Improvement factor = $p/\widehat{P}_{\mathrm{L}}$ (undefined at $p=0$). Source: \texttt{results/noise\_sweep.csv}.}
+\label{tab:noise}
+\begin{tabular}{rrrrrr}
+\toprule
+$p$ & Measured & Theory & Incorrect outputs & Difference & Improvement \\
+\midrule
+0.00 & 0.00000 & 0.00000 & 0 & 0.00000 & -- \\
+0.05 & 0.00770 & 0.00725 & 154 & 0.00045 & 6.49 \\
+0.10 & 0.02670 & 0.02800 & 534 & $-0.00130$ & 3.75 \\
+0.15 & 0.05910 & 0.06075 & 1,182 & $-0.00165$ & 2.54 \\
+0.20 & 0.10095 & 0.10400 & 2,019 & $-0.00305$ & 1.98 \\
+0.25 & 0.15825 & 0.15625 & 3,165 & 0.00200 & 1.58 \\
+0.30 & 0.22045 & 0.21600 & 4,409 & 0.00445 & 1.36 \\
+0.35 & 0.28070 & 0.28175 & 5,614 & $-0.00105$ & 1.25 \\
+0.40 & 0.35000 & 0.35200 & 7,000 & $-0.00200$ & 1.14 \\
+0.45 & 0.42460 & 0.42525 & 8,492 & $-0.00065$ & 1.06 \\
+0.50 & 0.49765 & 0.50000 & 9,953 & $-0.00235$ & 1.00 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:noise} shows that the largest absolute difference was 0.00445 at $p=0.30$. The largest standardised deviation was approximately 1.53 standard errors, calculated using $\sqrt{\pl(1-\pl)/20000}$ at the nonzero probabilities. The differences are consistent with finite-shot variation under the assumed independent noise model; this comparison is descriptive rather than a formal proof of model validity.
+
+\clearpage
+\section{Discussion}
+\subsection{Interpretation of the error suppression}
+The experiments demonstrate that conditional recovery using two mid-circuit parity measurements reproduces the expected behaviour of the three-qubit bit-flip code. All deterministic syndrome and output pairs agreed with the decoder, including the expected multi-error failures. The superposition experiment supports preservation of the tested logical state, and the noise sweep quantifies the resulting error suppression.
+
+Relative error reduction is defined as
+\begin{equation}
+R(p)=\frac{p-\widehat{P}_{\mathrm{L}}}{p}\times100\%,\qquad p>0.
+\end{equation}
+At $p=0.05$, the measured error probability was 0.00770, compared with an unprotected error probability of 0.05. This corresponds to an 84.6\% relative reduction, or a reduction by a factor of approximately 6.49. At $p=0.20$, the reduction was 49.5\%, and at $p=0.40$ it was only 12.5\%. The improvement factor falls to 1.36 at $p=0.30$ and approximately 1.00 at $p=0.50$ (Table~\ref{tab:noise}). As multiple physical errors become more probable, the advantage becomes smaller. At $p=0.50$, the measured probability of 0.49765 is close to the theoretical baseline of 0.5 and does not establish a meaningful advantage.
+
+The error suppression derives from the quadratic leading term in Equation~\eqref{eq:logical}: a single error need not cause logical failure if the feedback operates ideally. The results are consistent with the repetition-code mechanism described in \cite{repetition}. The contribution of this project is the implementation and systematic simulation-based evaluation of that mechanism, rather than the proposal of a new quantum code.
+
+\subsection{Technical challenges and mitigations}
+\textbf{Syndrome ordering.} Qiskit represents classical register values using least-significant-bit indexing while displaying high-order bits first \cite{bitordering}. Our correction uses the integer $s_0+2s_1$. We reversed the printed two-bit syndrome strings to compare them with theoretical notation $s_0s_1$. Distinguishing the numerical register value from its displayed string prevents the decoder from interchanging $d_0$ and $d_2$.
+
+\textbf{Noise injection and circuit optimisation.} Removing an identity instruction during transpilation would remove the location where its error channel was applied. We ran the random-error circuits without transpilation to retain the intended noise locations. This approach isolates independent data-qubit bit flips and does not reproduce a hardware-native circuit.
+
+\textbf{Interpretation of recorded results.} The field \texttt{corrected} in \texttt{cases.csv} indicates whether every recorded final output agrees with the expected final output, including expected failures. It does not mean that every original logical state was recovered. We therefore used the original input, final output and \texttt{status} fields together to distinguish validation from correction success.
+
+\subsection{Limitations and threats to validity}
+The three-qubit code cannot correct two simultaneous bit flips and cannot detect the complementary three-flip pattern. It also cannot correct general phase errors: a physical $Z$ error changes the relative phase of the encoded state without changing the measured bit parities.
+
+The simulation assumes perfect encoding, CNOT gates, ancillary measurements and conditional gates apart from the deliberately introduced bit-flip channel. Physical hardware may introduce gate, readout, relaxation and feedback errors. Consequently, the measured probabilities are specific to the controlled model, and the project does not establish a hardware fault-tolerance threshold or measure feedback latency.
+
+\clearpage
+
+\section{Conclusion}
+We implemented a dynamic three-qubit bit-flip correction circuit and evaluated its behaviour through exhaustive deterministic error configurations, a superposition experiment and an independent-noise probability sweep. All 16 deterministic outcomes matched their theoretical expectations, and the original logical value was recovered in the eight zero- and single-error configurations. The 8,000 superposition shots supported preservation of the tested equal superposition, while the noise sweep closely followed the theoretical logical failure probability. At a physical bit-flip probability of 0.05, the measured logical error probability was only 0.00770, corresponding to an 84.6\% reduction compared with an unprotected qubit. The study demonstrates how mid-circuit measurement and feedforward enable conditional recovery in a simulator, while identifying the limitations of the repetition code against multiple errors and more general noise.
+
+\section*{Reproducibility and Data Availability}
+The project archive contains the implementation and original results. Install the dependencies from \texttt{requirements.txt} and run \texttt{python main.py} from the project root to repeat the experiments. Experimental data are stored in \texttt{results/cases.csv}, \texttt{results/superposition.csv} and \texttt{results/noise\_sweep.csv}. No external dataset was required. A separate test suite checks the 16 deterministic configurations using 256 shots each. This report uses archived experiment outputs, not an additional test-suite run. The requirements file specifies a minimum Qiskit version but does not pin every package.
+
+\small
+\sloppy
+\begin{thebibliography}{9}
+\bibitem{repetition} IBM Quantum, \emph{Classical repetition codes}, Foundations of quantum error correction. \url{https://qiskit.qotlabs.org/learning/courses/foundations-of-quantum-error-correction/correcting-quantum-errors/repetition-codes}.
+\bibitem{qiskit2024} A. Javadi-Abhari et al., \emph{Quantum computing with Qiskit}, arXiv:2405.08810, 2024. \url{https://arxiv.org/abs/2405.08810}.
+\bibitem{dynamic} IBM Quantum, \emph{Classical feedforward and control flow (dynamic circuits)}. \url{https://eu-de.quantum.cloud.ibm.com/docs/en/qiskit/classical-feedforward-and-control-flow}.
+\bibitem{aer} Qiskit Aer, \emph{Building noise models}. \url{https://qiskit.github.io/qiskit-aer/tutorials/3_building_noise_models.html}.
+\bibitem{bitordering} IBM Quantum, \emph{Bit-ordering in the Qiskit SDK}. \url{https://quantum.cloud.ibm.com/docs/en/qiskit/bit-ordering}.
+\end{thebibliography}
+\clearpage
+\normalsize
+\fussy
+\appendix
+\section{Complete Experimental Histograms}
+\label{app:histograms}
+\renewcommand{\thefigure}{A.\arabic{figure}}
+\setcounter{figure}{0}
+The following figures reproduce all 16 archived deterministic histograms. Each panel contains 1,000 shots. Count keys display the final data output followed by the syndrome in Qiskit bit order ($s_1s_0$). Table~\ref{tab:cases} summarises the corresponding theoretical and measured outcomes.
+\subsection{Logical input \texorpdfstring{$\ket{0}$}{0}}
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_none.png}
+\par\small (a) No error
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_d0.png}
+\par\small (b) $d_0$
+\end{minipage}\par\vspace{1mm}
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_d1.png}
+\par\small (c) $d_1$
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_d2.png}
+\par\small (d) $d_2$
+\end{minipage}\par\vspace{1mm}
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_d0_d1.png}
+\par\small (e) $d_0+d_1$
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_d0_d2.png}
+\par\small (f) $d_0+d_2$
+\end{minipage}\par\vspace{1mm}
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_d1_d2.png}
+\par\small (g) $d_1+d_2$
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L0_d0_d1_d2.png}
+\par\small (h) $d_0+d_1+d_2$
+\end{minipage}\par\vspace{1mm}
+\caption{Complete archived deterministic histograms for logical input $\ket{0}$. The zero- and single-error cases recover the initial state; the two- and three-error cases yield the inverted logical output.}
+\label{fig:appendix-l0}
+\end{figure}
+\clearpage
+\subsection{Logical input \texorpdfstring{$\ket{1}$}{1}}
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_none.png}
+\par\small (a) No error
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_d0.png}
+\par\small (b) $d_0$
+\end{minipage}\par\vspace{1mm}
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_d1.png}
+\par\small (c) $d_1$
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_d2.png}
+\par\small (d) $d_2$
+\end{minipage}\par\vspace{1mm}
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_d0_d1.png}
+\par\small (e) $d_0+d_1$
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_d0_d2.png}
+\par\small (f) $d_0+d_2$
+\end{minipage}\par\vspace{1mm}
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_d1_d2.png}
+\par\small (g) $d_1+d_2$
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth,height=40mm,keepaspectratio]{hist_L1_d0_d1_d2.png}
+\par\small (h) $d_0+d_1+d_2$
+\end{minipage}\par\vspace{1mm}
+\caption{Complete archived deterministic histograms for logical input $\ket{1}$. The zero- and single-error cases recover the initial state; the two- and three-error cases yield the inverted logical output.}
+\label{fig:appendix-l1}
+\end{figure}
+\end{document}
